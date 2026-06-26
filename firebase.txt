@@ -1,0 +1,9 @@
+#define BLYNK_TEMPLATE_ID "TMPL3fSQWLNRH"
+#define BLYNK_TEMPLATE_NAME "Real time safety jacket"
+#define BLYNK_AUTH_TOKEN "aGkK-Hi6QZadQN0Rcd-g9cgd4jeyWscH"
+
+Firebase API key
+AIzaSyCB63TDBq99XaNo2DN13002npJd5JD7aZU
+
+https://realtime-safety-jacket-default-rtdb.asia-southeast1.firebasedatabase.app/
+

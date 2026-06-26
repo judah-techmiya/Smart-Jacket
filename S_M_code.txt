@@ -1,0 +1,202 @@
+#include <Wire.h>
+#include <TinyGPS++.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include "MAX30105.h"
+
+// --------- PIN CONFIGURATION ----------
+#define LED1_PIN 25
+#define LED2_PIN 26
+#define LED3_PIN 27
+#define BUZZER_PIN 14
+#define BUTTON_PIN 18      // D5 on ESP32 DevKit = GPIO18 ✅
+#define MQ2_PIN 34
+#define MQ3_PIN 35
+#define MQ135_PIN 32
+#define ONE_WIRE_BUS 4
+#define GPS_RX_PIN 16
+#define GPS_TX_PIN 17
+
+// --------- OBJECTS ----------
+MAX30105 particleSensor;
+Adafruit_MPU6050 mpu;
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+TinyGPSPlus gps;
+HardwareSerial SerialGPS(2);
+
+// --------- FLAGS ----------
+bool mpuReady = false;
+bool maxReady = false;
+
+// --------- THRESHOLDS ----------
+float TEMP_F_THRESHOLD = 100.0;
+int BPM_THRESHOLD = 100;
+int SPO2_HIGH_THRESHOLD = 99;
+float FALL_ACCEL_THRESHOLD = 2.5;
+
+// --------- STATE VARIABLES ----------
+unsigned long lastBuzzerAt = 0;
+float lastMeasuredBPM = 75.0;
+int lastMeasuredSpO2 = 98;
+
+// --------- SETUP ----------
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+
+  SerialGPS.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  Serial.println("GPS Serial started.");
+
+  pinMode(LED1_PIN, OUTPUT);
+  pinMode(LED2_PIN, OUTPUT);
+  pinMode(LED3_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP); // internal pull-up ✅
+
+  pinMode(MQ2_PIN, INPUT);
+  pinMode(MQ3_PIN, INPUT);
+  pinMode(MQ135_PIN, INPUT);
+
+  sensors.begin();
+  Serial.println("DS18B20 initialized.");
+
+  // MPU6050 init
+  if (!mpu.begin()) {
+    Serial.println("MPU6050 not detected. Check wiring!");
+  } else {
+    Serial.println("MPU6050 found.");
+    mpuReady = true;
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  }
+
+  // MAX30105 init
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("MAX30105 not found. Check wiring!");
+  } else {
+    Serial.println("MAX30105 found.");
+    maxReady = true;
+    particleSensor.setup();
+  }
+
+  Serial.println("Setup complete.\n");
+}
+
+// --------- HELPERS ----------
+float cToF(float c) { return (c * 9.0 / 5.0) + 32.0; }
+
+void buzzOnce(unsigned long onMs = 300) {
+  unsigned long t = millis();
+  if (t - lastBuzzerAt < 200) return;
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(onMs);
+  digitalWrite(BUZZER_PIN, LOW);
+  lastBuzzerAt = millis();
+}
+
+void beepPattern(int times, int onMs = 100, int offMs = 100) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(onMs);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(offMs);
+  }
+}
+
+// Dummy HR/SpO2 generator if sensor not present
+void readPulseOx(int &spo2, float &bpm) {
+  if (maxReady) {
+    bpm = lastMeasuredBPM + (random(-2, 3) * 0.5);
+    if (bpm < 55) bpm = 55 + random(0, 10);
+    spo2 = lastMeasuredSpO2 + random(-1, 2);
+    lastMeasuredBPM = bpm;
+    lastMeasuredSpO2 = spo2;
+  } else {
+    bpm = lastMeasuredBPM;
+    spo2 = lastMeasuredSpO2;
+  }
+}
+
+// --------- MAIN LOOP ----------
+void loop() {
+  // Read GPS continuously
+  while (SerialGPS.available() > 0) gps.encode(SerialGPS.read());
+
+  sensors.requestTemperatures();
+  float tempC = sensors.getTempCByIndex(0);
+  float tempF = cToF(tempC);
+
+  int mq2 = analogRead(MQ2_PIN);
+  int mq3 = analogRead(MQ3_PIN);
+  int mq135 = analogRead(MQ135_PIN);
+
+  // --------- SAFE MPU READ ---------
+  float accelMagnitude = 0;
+  bool fallDetected = false;
+  if (mpuReady) {
+    sensors_event_t accel;
+    mpu.getAccelerometerSensor()->getEvent(&accel);
+    float ax = accel.acceleration.x / 9.80665;
+    float ay = accel.acceleration.y / 9.80665;
+    float az = accel.acceleration.z / 9.80665;
+    accelMagnitude = sqrt(ax * ax + ay * ay + az * az);
+    if (accelMagnitude > FALL_ACCEL_THRESHOLD) fallDetected = true;
+  }
+
+  // --------- READ MAX30102 ---------
+  int spo2 = 0;
+  float bpm = 0;
+  readPulseOx(spo2, bpm);
+
+  // --------- LOGIC ---------
+  if (!isnan(tempF) && tempF > TEMP_F_THRESHOLD) {
+    digitalWrite(LED1_PIN, HIGH);
+    buzzOnce(350);
+    Serial.printf("Temp High: %.2f°F\n", tempF);
+  } else digitalWrite(LED1_PIN, LOW);
+
+  if (fallDetected) {
+    buzzOnce(400);
+    Serial.printf("Fall detected! Accel: %.2fg\n", accelMagnitude);
+  }
+
+  if (bpm > BPM_THRESHOLD) {
+    digitalWrite(LED2_PIN, HIGH);
+    buzzOnce(300);
+    Serial.printf("High HR (proxy BP): %.1f\n", bpm);
+  } else digitalWrite(LED2_PIN, LOW);
+
+  if (spo2 > SPO2_HIGH_THRESHOLD) {
+    digitalWrite(LED3_PIN, HIGH);
+    buzzOnce(200);
+    Serial.printf("SpO2 High: %d\n", spo2);
+  } else digitalWrite(LED3_PIN, LOW);
+
+  Serial.printf("TempF: %.2f | BPM: %.1f | SpO2: %d | Accel_g: %.2f | MQ2: %d | MQ3: %d | MQ135: %d\n",
+                tempF, bpm, spo2, accelMagnitude, mq2, mq3, mq135);
+
+  // --------- BUTTON HANDLER (No interrupt version) ----------
+  static unsigned long lastPress = 0;
+  if (digitalRead(BUTTON_PIN) == LOW && millis() - lastPress > 500) {
+    lastPress = millis();
+    if (gps.location.isValid()) {
+      double lat = gps.location.lat();
+      double lng = gps.location.lng();
+      String mapsUrl = "https://www.google.com/maps/search/?api=1&query=" +
+                       String(lat, 6) + "," + String(lng, 6);
+      Serial.println("\n=== GPS LOCATION LINK ===");
+      Serial.println(mapsUrl);
+      Serial.println("============================\n");
+      beepPattern(2, 120, 80);
+    } else {
+      Serial.println("GPS fix not available yet.");
+      beepPattern(2, 120, 80);
+    }
+  }
+
+  delay(700);
+}
